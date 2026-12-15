@@ -36,6 +36,7 @@ It is an experiment. The idea comes from camera tests, not a lab measurement, an
 - Brightness keys drive the software dimming, hardware stays at 100%, no permissions needed
 - Extra-dim levels below the stock minimum
 - The mouse pointer dims with the picture (DIM CURSOR TOO)
+- Choice of brightness pop-up: the macOS one, a black pill that grows out of the camera area, or the original SteadyDim HUD
 - Apple logo on the lid follows SteadyDim's brightness, or a manual level (including off)
 - Mesh Dimming, an experimental mode that dims with a fine pixel pattern
 - Optional toggle to disable temporal dithering

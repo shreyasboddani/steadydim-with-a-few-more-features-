@@ -879,6 +879,7 @@ final class Dimmer: ObservableObject {
     @Published var dimCursor = true                // built-in panel dims through the colour table, so the pointer dims too
     @Published var logoManual = false              // Apple logo on the lid: false = follow SteadyDim's level
     @Published var logoLevel: Double = 0.4         // manual logo level, 0 = off
+    @Published var popupStyle = 0                  // brightness pop-up: 0 = macOS, 1 = island pill, 2 = original SteadyDim HUD
     @Published var meshUnavailable = false         // mesh is on but cannot be used right now (scaled resolution)
     var panelPixels: (width: Int, height: Int)? = nil
     var panelPixelsRead = false
@@ -985,6 +986,7 @@ final class Dimmer: ObservableObject {
         meshDimming = defaults.bool(forKey: "meshDimming")
         if defaults.object(forKey: "dimCursor") != nil { dimCursor = defaults.bool(forKey: "dimCursor") }
         logoManual = defaults.bool(forKey: "logoManual")
+        popupStyle = min(2, max(0, defaults.integer(forKey: "popupStyle")))
         if defaults.object(forKey: "logoLevel") != nil { logoLevel = min(1.0, max(0.0, defaults.double(forKey: "logoLevel"))) }
         LidLogo.captureStock()
         level = min(1.0, max(minLevel, level))       // never start up with the display off
@@ -1418,6 +1420,13 @@ final class Dimmer: ObservableObject {
         UserDefaults.standard.set(on, forKey: "dimCursor")
         logLine("dim cursor: \(on ? "on" : "off")")
         apply()
+    }
+
+    /// Which brightness pop-up the keys show. Saved across launches.
+    func setPopupStyle(_ style: Int) {
+        popupStyle = min(2, max(0, style))
+        UserDefaults.standard.set(popupStyle, forKey: "popupStyle")
+        onKeyStep?()                                   // preview the chosen style
     }
 
     /// Apple logo: follow SteadyDim's level, or a level set by hand. Saved across launches.
@@ -2223,6 +2232,17 @@ struct PanelView: View {
             }
             .buttonStyle(.plain)
 
+            HStack(spacing: 6) {
+                tagText("POP-UP")
+                Spacer()
+                Button(action: { model.setPopupStyle(0) }) { Text("MACOS") }
+                    .buttonStyle(LineButton(filled: model.popupStyle == 0))
+                Button(action: { model.setPopupStyle(1) }) { Text("PILL") }
+                    .buttonStyle(LineButton(filled: model.popupStyle == 1))
+                Button(action: { model.setPopupStyle(2) }) { Text("ORIGINAL") }
+                    .buttonStyle(LineButton(filled: model.popupStyle == 2))
+            }
+
             if LidLogo.available {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -2623,6 +2643,88 @@ final class HUD {
     }
 }
 
+// MARK: - Island pill pop-up
+//
+// A black capsule that grows out of the camera housing at the top of the built-in display,
+// shows the level for a moment and shrinks back into it. It is drawn by SteadyDim (macOS does
+// not let apps use the real island pop-up), so it only looks like part of the island.
+
+final class PillState: ObservableObject {
+    @Published var level: Double = 0.5
+    @Published var open = false
+}
+
+struct PillView: View {
+    @ObservedObject var state: PillState
+    static let openSize = CGSize(width: 250, height: 38)
+    static let closedSize = CGSize(width: 60, height: 32)
+    var body: some View {
+        let size = state.open ? PillView.openSize : PillView.closedSize
+        ZStack {
+            Capsule().fill(Color.black)
+            HStack(spacing: 10) {
+                Image(systemName: "sun.max.fill").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.22))
+                        Capsule().fill(Color.white).frame(width: max(0, g.size.width * CGFloat(state.level)))
+                    }
+                }
+                .frame(height: 6)
+                Text(String(format: "%.0f", state.level * 100.0))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(.white)
+                    .frame(width: 26, alignment: .trailing)
+            }
+            .padding(.horizontal, 16)
+            .opacity(state.open ? 1 : 0)
+        }
+        .frame(width: size.width, height: size.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .opacity(state.open ? 1 : 0)
+        .animation(.spring(response: 0.32, dampingFraction: 0.78), value: state.open)
+        .animation(.easeOut(duration: 0.12), value: state.level)
+    }
+}
+
+final class PillHUD {
+    var panel: NSPanel?
+    let state = PillState()
+    var generation = 0
+
+    func show(level: Double, on screen: NSScreen?) {
+        generation += 1
+        let shown = generation
+        guard let scr = screen ?? NSScreen.main else { return }
+        let w = PillView.openSize.width + 40, h = PillView.openSize.height + 10
+        if panel == nil {
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) - 1)   // above the menu bar
+            p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            p.isReleasedWhenClosed = false
+            p.contentView = NSHostingView(rootView: PillView(state: state))
+            panel = p
+        }
+        guard let p = panel else { return }
+        let f = scr.frame
+        p.setFrame(NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h), display: false)
+        p.orderFrontRegardless()
+        state.level = level
+        state.open = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            guard let me = self, me.generation == shown else { return }
+            me.state.open = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                if me.generation == shown { me.panel?.orderOut(nil) }
+            }
+        }
+    }
+}
+
 // MARK: - Native brightness pop-up
 //
 // macOS never sees the brightness keys while SteadyDim is in charge, so its own pop-up (the
@@ -2763,6 +2865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var hosting: NSHostingController<PanelView>!
     var testWindow: NSWindow?
     let hud = HUD()
+    let pill = PillHUD()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -2780,7 +2883,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onOpenTest = { [weak self] in self?.openTest() }
         model.onKeyStep = { [weak self] in
             guard let me = self else { return }
-            if NativeOSD.showBrightness(me.model.level, display: gDisplay != 0 ? gDisplay : CGMainDisplayID()) { return }
+            let screen = gDisplay != 0 ? builtinScreen(gDisplay) : nil
+            if me.model.popupStyle == 1 { me.pill.show(level: me.model.level, on: screen); return }
+            if me.model.popupStyle == 0,
+               NativeOSD.showBrightness(me.model.level, display: gDisplay != 0 ? gDisplay : CGMainDisplayID()) { return }
             let text = me.model.nits <= 0.0 ? "OFF" : "\(me.model.nitsLabel) NITS"
             me.hud.show(level: me.model.level, label: text, on: gDisplay != 0 ? builtinScreen(gDisplay) : nil)
         }
