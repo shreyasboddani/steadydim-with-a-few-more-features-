@@ -2711,7 +2711,10 @@ final class PillHUD {
         }
         guard let p = panel else { return }
         let f = scr.frame
-        p.setFrame(NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h), display: false)
+        // Gap from the top edge of the screen; tweak with `defaults write local.steadydim pillTop -float N`.
+        let d = UserDefaults.standard
+        let top = d.object(forKey: "pillTop") != nil ? CGFloat(d.double(forKey: "pillTop")) : 8
+        p.setFrame(NSRect(x: f.midX - w / 2, y: f.maxY - h - top, width: w, height: h), display: false)
         p.orderFrontRegardless()
         state.level = level
         state.open = true
