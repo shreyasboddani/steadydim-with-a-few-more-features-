@@ -2656,26 +2656,26 @@ final class PillState: ObservableObject {
 
 struct PillView: View {
     @ObservedObject var state: PillState
-    static let openSize = CGSize(width: 250, height: 38)
+    static let openSize = CGSize(width: 176, height: 32)
     static let closedSize = CGSize(width: 60, height: 32)
     var body: some View {
         let size = state.open ? PillView.openSize : PillView.closedSize
         ZStack {
             Capsule().fill(Color.black)
-            HStack(spacing: 10) {
-                Image(systemName: "sun.max.fill").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+            HStack(spacing: 8) {
+                Image(systemName: "sun.max.fill").font(.system(size: 11, weight: .semibold)).foregroundColor(.white)
                 GeometryReader { g in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.white.opacity(0.22))
                         Capsule().fill(Color.white).frame(width: max(0, g.size.width * CGFloat(state.level)))
                     }
                 }
-                .frame(height: 6)
+                .frame(height: 4)
                 Text(String(format: "%.0f", state.level * 100.0))
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(.white)
-                    .frame(width: 26, alignment: .trailing)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit()).foregroundColor(.white)
+                    .frame(width: 20, alignment: .trailing)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 12)
             .opacity(state.open ? 1 : 0)
         }
         .frame(width: size.width, height: size.height)
