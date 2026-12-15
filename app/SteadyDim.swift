@@ -1154,7 +1154,7 @@ final class Dimmer: ObservableObject {
         } else if !active {
             wanted = 10.0
         } else {
-            wanted = brightnessEventsDisplay != 0 ? 3.0 : 1.0
+            wanted = brightnessEventsDisplay != 0 ? 10.0 : 1.0   // changes arrive as callbacks; this is a safety net
         }
         if wanted == timerInterval, (timer != nil) == (wanted > 0) { return }
         timer?.invalidate()
@@ -1327,7 +1327,9 @@ final class Dimmer: ObservableObject {
             return
         }
         let target = outputNits
+        var rebuilt = false
         if target != lutTarget || lut.isEmpty {
+            rebuilt = true
             let capacity = Int(CGDisplayGammaTableCapacity(gDisplay))
             let size = capacity >= 2 ? min(capacity, 4096) : 256
             let fraction = max(0.0, min(1.0, target / maxNits))
@@ -1350,8 +1352,29 @@ final class Dimmer: ObservableObject {
             lut = table
             lutTarget = target
         }
+        // Power: re-sending an unchanged table every tick makes the display pipeline reload it.
+        // Reading it back is cheap, so only send when it changed or macOS reset it.
+        if !rebuilt {
+            if loadedTableMatches() { return }
+            logLine("colour table was reset by macOS: sent again")
+        }
         let err = CGSetDisplayTransferByTable(gDisplay, UInt32(lut.count), lut, lut, lut)
         if err != .success { logLine("gamma table call failed: \(err.rawValue)") }
+    }
+
+    /// True if the display's current table is the one SteadyDim last built (checked at a few points).
+    func loadedTableMatches() -> Bool {
+        let capacity = CGDisplayGammaTableCapacity(gDisplay)
+        guard capacity > 0, !lut.isEmpty else { return false }
+        var r = [CGGammaValue](repeating: 0, count: Int(capacity)), g = r, b = r
+        var count: UInt32 = 0
+        guard CGGetDisplayTransferByTable(gDisplay, capacity, &r, &g, &b, &count) == .success,
+              Int(count) == lut.count else { return false }
+        for i in [1, lut.count / 4, lut.count / 2, lut.count - 1] {
+            let want = lut[i]
+            if abs(r[i] - want) > 0.002 || abs(g[i] - want) > 0.002 || abs(b[i] - want) > 0.002 { return false }
+        }
+        return true
     }
 
     func pinHardware() {
