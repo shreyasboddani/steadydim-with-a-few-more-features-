@@ -899,7 +899,7 @@ final class Dimmer: ObservableObject {
     @Published var dimCursor = true                // built-in panel dims through the colour table, so the pointer dims too
     @Published var logoManual = false              // Apple logo on the lid: false = follow SteadyDim's level
     @Published var logoLevel: Double = 0.4         // manual logo level, 0 = off
-    @Published var handoffAbove: Double = 0.5      // above this level stock dimming takes over (saves power); 1 = never
+    @Published var handoffAbove: Double = 1.0      // above this level stock dimming takes over (saves power); 1 = never
     @Published var popupStyle = 0                  // brightness pop-up: 0 = macOS, 1 = island pill, 2 = original SteadyDim HUD
     @Published var meshUnavailable = false         // mesh is on but cannot be used right now (scaled resolution)
     var panelPixels: (width: Int, height: Int)? = nil

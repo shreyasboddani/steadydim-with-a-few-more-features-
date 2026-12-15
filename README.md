@@ -36,7 +36,7 @@ It is an experiment. The idea comes from camera tests, not a lab measurement, an
 - Brightness keys drive the software dimming, hardware stays at 100%, no permissions needed
 - Extra-dim levels below the stock minimum
 - The mouse pointer dims with the picture (DIM CURSOR TOO)
-- Flicker-free only where you need it: above a level you pick (50% by default, or 75%, or never) SteadyDim hands the dimming to macOS at the same brightness, which saves power
+- Flicker-free only where you need it: flicker-free at every level by default; optionally, above 50% or 75%, SteadyDim hands the dimming to macOS at the same brightness, which saves power
 - Choice of brightness pop-up: the macOS one, a black pill that grows out of the camera area, or the original SteadyDim HUD
 - Apple logo on the lid follows SteadyDim's brightness, or a manual level (including off)
 - Mesh Dimming, an experimental mode that dims with a fine pixel pattern
