@@ -36,6 +36,7 @@ It is an experiment. The idea comes from camera tests, not a lab measurement, an
 - Brightness keys drive the software dimming, hardware stays at 100%, no permissions needed
 - Extra-dim levels below the stock minimum
 - The mouse pointer dims with the picture (DIM CURSOR TOO)
+- Flicker-free only where you need it: above a level you pick (50% by default, or 75%, or never) SteadyDim hands the dimming to macOS at the same brightness, which saves power
 - Choice of brightness pop-up: the macOS one, a black pill that grows out of the camera area, or the original SteadyDim HUD
 - Apple logo on the lid follows SteadyDim's brightness, or a manual level (including off)
 - Mesh Dimming, an experimental mode that dims with a fine pixel pattern
@@ -77,6 +78,7 @@ Besides public APIs it uses a few private macOS interfaces: DisplayServices (har
 
 ## Notes and caveats
 
+- Power: at 100% hardware the panel runs its supply higher, so lit pixels cost more than under stock dimming at the same brightness. Measured on an M5 Pro with a full white screen: about +1 W at 30 nits and +1.45 W at 160 nits; with a black screen the difference is near zero. Dark themes and the FLICKER-FREE UP TO setting keep the cost low.
 - HDR highlights are limited to SDR white while SteadyDim dims. Full HDR at low brightness needs the panel's hardware level turned down, which is what brings the PWM back; pause SteadyDim for HDR content.
 - Very dark gradients can show slight banding at the lowest levels, more so with dithering off.
 - On other displays the overlay sits on top of the screen, so screenshots and screen recordings capture it as a darkened layer.

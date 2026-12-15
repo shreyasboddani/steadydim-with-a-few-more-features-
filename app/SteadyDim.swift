@@ -899,6 +899,7 @@ final class Dimmer: ObservableObject {
     @Published var dimCursor = true                // built-in panel dims through the colour table, so the pointer dims too
     @Published var logoManual = false              // Apple logo on the lid: false = follow SteadyDim's level
     @Published var logoLevel: Double = 0.4         // manual logo level, 0 = off
+    @Published var handoffAbove: Double = 0.5      // above this level stock dimming takes over (saves power); 1 = never
     @Published var popupStyle = 0                  // brightness pop-up: 0 = macOS, 1 = island pill, 2 = original SteadyDim HUD
     @Published var meshUnavailable = false         // mesh is on but cannot be used right now (scaled resolution)
     var panelPixels: (width: Int, height: Int)? = nil
@@ -1007,6 +1008,7 @@ final class Dimmer: ObservableObject {
         if defaults.object(forKey: "dimCursor") != nil { dimCursor = defaults.bool(forKey: "dimCursor") }
         logoManual = defaults.bool(forKey: "logoManual")
         popupStyle = min(2, max(0, defaults.integer(forKey: "popupStyle")))
+        if defaults.object(forKey: "handoffAbove") != nil { handoffAbove = min(1.0, max(0.25, defaults.double(forKey: "handoffAbove"))) }
         if defaults.object(forKey: "logoLevel") != nil { logoLevel = min(1.0, max(0.0, defaults.double(forKey: "logoLevel"))) }
         LidLogo.captureStock()
         level = min(1.0, max(minLevel, level))       // never start up with the display off
@@ -1179,6 +1181,15 @@ final class Dimmer: ObservableObject {
     /// Called on the main thread when the hardware level moves. Puts it straight back to maximum
     /// while SteadyDim is in charge, so the PWM never gets more than a moment.
     func hardwareChanged(to value: Double?) {
+        if aboveHandoff, gDisplay != 0, Date().timeIntervalSince(handoffSetAt) > 1.5 {
+            // Control Center or similar moved the stock slider: follow it, and go back to steady
+            // dimming if it went below the hand-off level.
+            let now = value ?? Double(hardwareBrightness(gDisplay) ?? Float(level))
+            if abs(now - level) > 0.01 {
+                DispatchQueue.main.async { [weak self] in self?.setLevel(now) }
+            }
+            return
+        }
         guard steadyMode, gDisplay != 0 else { return }
         if Date().timeIntervalSince(hardwareChangedAt) < 3.0 { return }   // the test is ramping on purpose
         let now = value ?? Double(hardwareBrightness(gDisplay) ?? 1.0)
@@ -1357,7 +1368,55 @@ final class Dimmer: ObservableObject {
         }
     }
 
-    var steadyMode: Bool { return inUse && (active || testOpen) && !(testOpen && testHardware) }
+    var steadyMode: Bool { return inUse && (active || testOpen) && !(testOpen && testHardware) && !aboveHandoff }
+
+    // Power: at 100% hardware the panel runs its supply higher, so lit pixels cost more than under
+    // stock dimming at the same brightness (measured on M5 Pro, white screen: +0.95 W at 30 nits,
+    // +1.45 W at 160 nits; black screen: about +0.02 W). Above handoffAbove SteadyDim lets the
+    // stock hardware dimming do the work at the same slider position, keeping the keys, pop-up and
+    // dial; below it the panel goes back to its steady state.
+    var aboveHandoff: Bool { return inUse && active && !testOpen && handoffAbove < 0.999 && level > handoffAbove + 0.0001 }
+    var handoffSetAt = Date.distantPast
+    var handoffEngaged = false
+
+    /// Stock dimming at the slider position: identity colour table, no overlay, hardware at level.
+    /// The hardware is moved first and the table released a moment later, so the switch dips
+    /// briefly darker instead of flashing brighter.
+    func applyHandoff() {
+        gDimOverlay.set(opacity: 0, shown: false)
+        gMeshOverlay.hide()
+        let target = Float(min(1.0, max(lowestStep, level)))
+        if let hw = hardwareBrightness(gDisplay), abs(hw - target) < 0.002 {
+            // already there
+        } else {
+            handoffSetAt = Date()
+            setHardwareBrightness(gDisplay, target)
+        }
+        if !handoffEngaged {
+            handoffEngaged = true
+            logLine(String(format: "above %.0f%%: stock dimming at %.4f (saves power)", handoffAbove * 100.0, target))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let me = self, me.aboveHandoff else { return }
+                me.releaseTable()
+            }
+        } else {
+            releaseTable()
+        }
+    }
+
+    func releaseTable() {
+        if lutTarget >= 0 || !lut.isEmpty {
+            if gDisplay != 0 { CGDisplayRestoreColorSyncSettings() }
+            lut = []
+            lutTarget = -1.0
+        }
+    }
+
+    func setHandoffAbove(_ value: Double) {
+        handoffAbove = min(1.0, max(0.25, value))
+        UserDefaults.standard.set(handoffAbove, forKey: "handoffAbove")
+        apply()
+    }
 
     // The overlay is the everyday dimming method. The flicker test still uses the gamma table
     // (the overlay would sit on top of the test window), which is fine: both hold the hardware at
@@ -1478,7 +1537,13 @@ final class Dimmer: ObservableObject {
             gEngaged = true
             gRestoreHardware = Float(min(1.0, max(lowestStep, level)))
         }
-        if steadyMode && ensureDisplay() {
+        if aboveHandoff && ensureDisplay() {
+            applyHandoff()
+        } else if steadyMode && ensureDisplay() {
+            if handoffEngaged {
+                handoffEngaged = false
+                logLine("back below the hand-off level: steady dimming")
+            }
             refreshDimming()
             pinHardware()
         } else {
@@ -2270,6 +2335,23 @@ struct PanelView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    tagText("FLICKER-FREE UP TO")
+                    Spacer()
+                    Button(action: { model.setHandoffAbove(0.5) }) { Text("50%") }
+                        .buttonStyle(LineButton(filled: abs(model.handoffAbove - 0.5) < 0.01))
+                    Button(action: { model.setHandoffAbove(0.75) }) { Text("75%") }
+                        .buttonStyle(LineButton(filled: abs(model.handoffAbove - 0.75) < 0.01))
+                    Button(action: { model.setHandoffAbove(1.0) }) { Text("100%") }
+                        .buttonStyle(LineButton(filled: model.handoffAbove >= 0.999))
+                }
+                if model.aboveHandoff {
+                    Text("ABOVE THIS: STOCK DIMMING, SAVES POWER")
+                        .font(Theme.mono(8)).foregroundColor(Theme.dim)
+                }
+            }
 
             HStack(spacing: 6) {
                 tagText("POP-UP")
