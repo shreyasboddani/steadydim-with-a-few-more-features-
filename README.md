@@ -14,9 +14,13 @@ The tandem OLED display in the latest MacBook Pro dims using pulse width modulat
 
 ## How it works
 
-SteadyDim pins the hardware brightness at 100%, the one setting where the panel does not pulse, and dims what you see with a black, click-through overlay on top of the screen. You get a darker image while the panel keeps running in its steady state, so the PWM never comes back. The brightness keys still work; they move the software dimming instead of the panel.
+SteadyDim pins the hardware brightness at 100%, the one setting where the panel does not pulse, and dims the picture in software. On the built-in display it scales the display's colour table, which also dims the mouse pointer; other displays get a black, click-through overlay. You get a darker image while the panel keeps running in its steady state, so the PWM never comes back.
 
-Nothing is written to the display hardware and nothing is permanent. Pause or quit the app, or restart the Mac, and everything returns to stock.
+The brightness keys move the software dimming instead of the panel. While SteadyDim is active they are remapped at the HID level (with `hidutil`) to spare keys and caught as ordinary hot keys, so no Accessibility or Input Monitoring permission is needed and macOS shows no "accessing keyboard" indicator. Each press shows the system's own brightness pop-up.
+
+On models with the glowing Apple logo on the lid, the logo normally follows the panel's hardware level, which would leave it at its brightest. SteadyDim sets it to the level stock macOS gives at SteadyDim's brightness, or to a level you choose.
+
+While it dims, SteadyDim also turns off temporal dithering (optional) and auto-brightness, which would fight the pinned panel. Pause, screen lock and Quit hand everything back to stock: hardware level, keys, logo, dithering and auto-brightness. A paused SteadyDim leaves the Mac exactly as stock.
 
 ## Mesh Dimming (experimental)
 
@@ -29,12 +33,16 @@ It is an experiment. The idea comes from camera tests, not a lab measurement, an
 ## Features
 
 - Menu bar app with a circular brightness dial
-- Brightness keys drive the software dimming, hardware stays at 100%
+- Brightness keys drive the software dimming, hardware stays at 100%, no permissions needed
+- Extra-dim levels below the stock minimum
+- The mouse pointer dims with the picture (DIM CURSOR TOO)
+- Apple logo on the lid follows SteadyDim's brightness, or a manual level (including off)
 - Mesh Dimming, an experimental mode that dims with a fine pixel pattern
 - Optional toggle to disable temporal dithering
 - Built-in Help panel explaining the fix
 - Launch at login
-- No sudo, no kernel extensions, nothing persistent
+- Light on resources: about 0% CPU and ~35 MB of memory; the timer stops while the screen is asleep or locked
+- No sudo, no kernel extensions
 
 ## Requirements
 
@@ -45,28 +53,33 @@ It is an experiment. The idea comes from camera tests, not a lab measurement, an
 ## Build and install
 
 ```
-git clone https://github.com/pjc-dev/steadydim.git
-cd steadydim/app
+git clone https://github.com/shreyasboddani/MACPROLEDdim.git
+cd MACPROLEDdim/app
 bash build.sh
 ```
 
-`build.sh` compiles the app, signs it ad-hoc, installs it to `/Applications` and launches it. It also resets the Accessibility permission for the app so macOS re-prompts you. Grant Accessibility so SteadyDim can read the brightness keys.
+`build.sh` compiles the app, signs it, installs it to `/Applications` and launches it. It signs with your Apple Development certificate if you have one (free, from Xcode with an Apple ID), otherwise with a local identity or ad-hoc. No permissions need to be granted.
 
 ### Just want the app
 
-Grab the `.dmg` from the [latest release](https://github.com/pjc-dev/steadydim/releases/latest), drag SteadyDim to Applications, and open it. Because it is not notarized, the first launch is blocked: open System Settings, go to Privacy and Security, scroll down and click "Open Anyway". Then grant Accessibility when asked.
+The original project publishes a `.dmg` in its [latest release](https://github.com/pjc-dev/steadydim/releases/latest) (without the changes in this fork). Because it is not notarized, the first launch is blocked: open System Settings, go to Privacy and Security, scroll down and click "Open Anyway". That version asks for Accessibility to read the brightness keys.
 
 ## Usage
 
-Open SteadyDim from the menu bar. Drag the ring or use the brightness keys to dim. The badge reads ACTIVE while it is running. Pause hands the display back to stock; Quit restores everything.
+Open SteadyDim from the menu bar. Drag the ring or use the brightness keys to dim. The badge reads ACTIVE while it is running. Under APPLE LOGO, choose FOLLOW SCREEN or MANUAL. Pause hands the display back to stock; Quit restores everything.
 
 ## Safety
 
-SteadyDim uses only public macOS APIs. It holds hardware brightness at its maximum and dims the picture, which puts less total light through the panel than normal bright use, so there is no added wear. It does not modify firmware or driver state, and it writes nothing persistent.
+SteadyDim holds hardware brightness at its maximum and dims the picture. "Maximum" is the panel's brightness setting, not the light it gives off: each pixel emits the same light it would under stock dimming at that level, just steadily instead of in 240 Hz pulses, so there is no added wear. It does not modify firmware or kernel drivers.
+
+Besides public APIs it uses a few private macOS interfaces: DisplayServices (hardware brightness), CoreBrightness (auto-brightness and the logo's brightness table), the framebuffer's dithering property, and the system on-screen display. The logo table and the auto-brightness setting are saved by macOS, so SteadyDim keeps a copy of the stock values and writes them back whenever it hands over, including after a crash on the next launch.
 
 ## Notes and caveats
 
-- Because the overlay sits on top of the screen, screenshots and screen recordings capture it as a darkened layer.
+- HDR highlights are limited to SDR white while SteadyDim dims. Full HDR at low brightness needs the panel's hardware level turned down, which is what brings the PWM back; pause SteadyDim for HDR content.
+- Very dark gradients can show slight banding at the lowest levels, more so with dithering off.
+- On other displays the overlay sits on top of the screen, so screenshots and screen recordings capture it as a darkened layer.
+- The logo is at least about 12 nits in a dark room (a limit macOS applies on top), except in MANUAL at 0%, which turns it off.
 - Mesh Dimming needs the built-in display at its default resolution. At a scaled resolution the app falls back to normal dimming.
 - The published flicker measurements were taken on the 14-inch model. The 16-inch panel has not been formally measured, though owners report the same symptoms.
 

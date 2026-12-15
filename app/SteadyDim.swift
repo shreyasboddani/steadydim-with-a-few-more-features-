@@ -1,4 +1,4 @@
-// SteadyDim.swift  (v12)
+// SteadyDim.swift  (v14)
 //
 // Keeps the built-in PROLED panel at maximum hardware brightness, the one setting measured as
 // free of pulsing (Notebookcheck: 240 Hz / 56% modulation below 100%, nothing at 100%), and
@@ -27,9 +27,18 @@
 // Build with build.sh (same folder). It compiles this file, wraps it in
 // SteadyDim.app with an icon, signs it locally and installs it in /Applications.
 //
-// Nothing here writes to a driver. Quit, Pause and crashes all fall back to stock behaviour.
+// v13-v14 (fork): the built-in panel is dimmed through the colour table so the pointer dims too,
+// with extra-dim levels below the stock minimum; brightness keys are remapped with hidutil and
+// caught as hot keys (no Accessibility permission, no indicator) and show the system brightness
+// pop-up; the lid's Apple logo follows SteadyDim's level or a manual one; brightness-change
+// callbacks re-pin the panel at once and the timer stops while asleep or locked; dithering and
+// auto-brightness are turned off only while SteadyDim dims.
+//
+// Nothing here modifies firmware or kernel drivers. Quit, Pause and screen lock hand everything
+// back to stock (hardware level, keys, logo, dithering, auto-brightness).
 
 import AppKit
+import Carbon
 import SwiftUI
 import Combine
 import CoreGraphics
@@ -71,6 +80,207 @@ func setHardwareBrightness(_ display: CGDirectDisplayID, _ value: Float) {
     if let p = cdSetPtr {
         let fn = unsafeBitCast(p, to: CDSetFn.self)
         fn(display, Double(value))
+    }
+}
+
+// Event-driven re-pin: DisplayServices calls back whenever anything (Control Center, a stray key,
+// auto-brightness, another app) moves the hardware level, so the app does not have to poll fast
+// to catch it. Verified on macOS 27.3 / M5 Pro: the callback runs on a background thread and
+// carries the new level in userInfo["value"]. Falls back to polling if the symbol is missing.
+typealias DSRegisterFn = @convention(c) (CGDirectDisplayID, UnsafeRawPointer?, CFNotificationCallback) -> Int32
+let dsRegisterPtr = symbol(dsLib, "DisplayServicesRegisterForBrightnessChangeNotifications")
+
+@discardableResult
+func registerBrightnessChanges(_ display: CGDirectDisplayID) -> Bool {
+    guard let p = dsRegisterPtr, display != 0 else { return false }
+    let fn = unsafeBitCast(p, to: DSRegisterFn.self)
+    return fn(display, nil) { _, _, _, _, info in
+        var value: Double? = nil
+        if let dict = info as NSDictionary?, let v = dict["value"] {
+            value = (v as? NSNumber)?.doubleValue ?? Double("\(v)")
+        }
+        DispatchQueue.main.async { Dimmer.shared.hardwareChanged(to: value) }
+    } == 0
+}
+
+// Stock auto-brightness keeps pulling the hardware level down, which brings the PWM back and
+// fights the pin. These read and switch the same setting as System Settings > Displays >
+// "Automatically adjust brightness", through the CoreBrightness client the system uses.
+let cbLoaded: Bool = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW) != nil
+
+/// One shared client: a fresh one per call can drop a request that is still in flight.
+let gBrightnessClient: NSObject? = {
+    guard cbLoaded, let cls = NSClassFromString("BrightnessSystemClient") as? NSObject.Type else { return nil }
+    return cls.init()
+}()
+
+func brightnessClient() -> NSObject? { return gBrightnessClient }
+
+func autoBrightnessEnabled() -> Bool? {
+    guard let c = brightnessClient(), c.responds(to: NSSelectorFromString("copyPropertyForKey:")),
+          let v = c.perform(NSSelectorFromString("copyPropertyForKey:"), with: "CBAutoBrightnessEnabled")?
+            .takeRetainedValue() as? NSNumber else { return nil }
+    return v.boolValue
+}
+
+@discardableResult
+func setAutoBrightness(_ on: Bool) -> Bool {
+    guard let c = brightnessClient(), c.responds(to: NSSelectorFromString("setProperty:forKey:")) else { return false }
+    _ = c.perform(NSSelectorFromString("setProperty:forKey:"), with: NSNumber(value: on), with: "CBAutoBrightnessEnabled")
+    return autoBrightnessEnabled() == on
+}
+
+// MARK: - Apple logo on the lid
+//
+// The PROLED MacBook Pro lights the Apple logo on the lid with an LED strip (IORegistry node
+// bklb-backlight, PWM at ~25 kHz, too fast to flicker). CoreBrightness sets its level from the
+// panel's hardware brightness through LEPWMBrightnessNitsMapping (display nits -> logo nits),
+// clamped by ambient-light tables. SteadyDim pins the panel at maximum, so stock would leave the
+// logo at its brightest. Instead SteadyDim rewrites the mapping to a flat line at the level the
+// logo should have: what stock gives at SteadyDim's own level, or a level chosen by hand. The
+// tables are readable and writable through BrightnessSystemClient; corebrightnessd picks up a
+// change at its next light-sensor sample (about a second). The stock tables are saved and put
+// back whenever SteadyDim hands over (pause, lock, quit).
+enum LidLogo {
+    static let mapKey = "LEPWMBrightnessNitsMapping"
+    static let modeKey = "LEBacklightMode"         // 0 = logo off, 2 = on (stock); remembered across restarts
+    static let minNits = 12.5                      // the logo's lowest lit level in Apple's tables
+    static let maxNits = 1000.0                    // and its highest
+    static var stock: [[Double]]?
+    static var stockMode = 2
+    static var written = ""                        // the mapping SteadyDim last wrote
+    static var modeWritten: Int?
+    static var available: Bool { return stock != nil }
+
+    static func read(_ key: String) -> Any? {
+        guard let c = brightnessClient(), c.responds(to: NSSelectorFromString("copyPropertyForKey:")) else { return nil }
+        return c.perform(NSSelectorFromString("copyPropertyForKey:"), with: key)?.takeRetainedValue()
+    }
+
+    static func set(_ value: Any, _ key: String) {
+        guard let c = brightnessClient(), c.responds(to: NSSelectorFromString("setProperty:forKey:")) else { return }
+        _ = c.perform(NSSelectorFromString("setProperty:forKey:"), with: value, with: key)
+    }
+
+    static func readMapping() -> [[Double]]? {
+        guard let raw = read(mapKey) as? [Any] else { return nil }
+        var points: [[Double]] = []
+        for item in raw {
+            guard let pair = item as? [Any], pair.count == 2 else { return nil }
+            points.append(pair.map { v -> Double in
+                if let n = v as? NSNumber { return n.doubleValue }
+                return Double("\(v)") ?? 0
+            })
+        }
+        return points.isEmpty ? nil : points
+    }
+
+    static var pending: [[Double]]?
+    static var lastWrite = Date.distantPast
+
+    /// Writes are coalesced to at most ~12 a second: corebrightnessd saves the table on every write.
+    static func writeMapping(_ points: [[Double]]) {
+        let tag = points.map { "\($0[0]),\($0[1])" }.joined(separator: ";")
+        if written == tag { pending = nil; return }
+        let wait = 0.08 - Date().timeIntervalSince(lastWrite)
+        if wait > 0 {
+            let first = pending == nil
+            pending = points
+            if first { DispatchQueue.main.asyncAfter(deadline: .now() + wait) { flushPending() } }
+            return
+        }
+        pending = nil
+        set(points.map { [NSNumber(value: $0[0]), NSNumber(value: $0[1])] } as NSArray, mapKey)
+        written = tag
+        lastWrite = Date()
+        nudge()
+    }
+
+    static func flushPending() {
+        guard let p = pending else { return }
+        pending = nil
+        lastWrite = .distantPast
+        writeMapping(p)
+    }
+
+    /// corebrightnessd only re-evaluates the logo when the panel level is set or the light reading
+    /// changes, and the panel level is pinned, so a new table could wait many seconds in a steady
+    /// room. Setting the panel to the level it already has (no visible change) makes it re-evaluate
+    /// at once: the new level is taken in ~30 ms and faded in over ~0.4 s, as stock does.
+    static func nudge() {
+        guard gDisplay != 0, let hw = hardwareBrightness(gDisplay) else { return }
+        setHardwareBrightness(gDisplay, hw)
+    }
+
+    static func writeMode(_ mode: Int) {
+        if modeWritten == mode { return }
+        set(NSNumber(value: mode), modeKey)
+        modeWritten = mode
+        UserDefaults.standard.set(mode != stockMode, forKey: "logoModeChanged")
+    }
+
+    /// Remember Apple's table and mode. If an earlier run did not get to put them back, use the saved copy.
+    static func captureStock() {
+        let d = UserDefaults.standard
+        if let now = readMapping(), !(now.count == 2 && now[0][1] == now[1][1]) {
+            stock = now
+            d.set(now, forKey: "logoStock")
+        } else if let saved = d.array(forKey: "logoStock") as? [[Double]], !saved.isEmpty {
+            stock = saved
+        }
+        let mode = (read(modeKey) as? NSNumber)?.intValue
+        if d.bool(forKey: "logoModeChanged") {
+            stockMode = d.object(forKey: "logoStockMode") != nil ? d.integer(forKey: "logoStockMode") : 2
+        } else if let m = mode {
+            stockMode = m
+            d.set(m, forKey: "logoStockMode")
+        }
+        if stockMode == 0 { stockMode = 2 }        // never treat "off" as the level to hand back
+        logLine("logo: \(available ? "found the lid logo controls (mode \(mode.map { String($0) } ?? "?"))" : "no lid logo controls on this Mac")")
+    }
+
+    static func interpolate(_ points: [[Double]], _ x: Double) -> Double {
+        guard let first = points.first else { return 0 }
+        if x <= first[0] { return first[1] }
+        for i in 1..<points.count where x <= points[i][0] {
+            let a = points[i - 1], b = points[i]
+            let t = b[0] > a[0] ? (x - a[0]) / (b[0] - a[0]) : 1
+            return a[1] + (b[1] - a[1]) * t
+        }
+        return points[points.count - 1][1]
+    }
+
+    static func flat(_ nits: Double) -> [[Double]] {
+        let v = (nits * 10).rounded() / 10
+        return [[0, v], [1e9, v]]
+    }
+
+    /// Follow the screen: the logo level stock macOS gives at `screenNits`.
+    static func follow(screenNits: Double) {
+        guard let map = stock else { return }
+        writeMode(stockMode)
+        writeMapping(flat(interpolate(map, screenNits)))
+    }
+
+    /// Manual: `level` 0...1, 0 = off, then Apple's lowest to highest level on a perceptual scale.
+    /// macOS still applies its room-light limits on top (in a dark room roughly 12 to 220 nits).
+    static func manual(_ level: Double) {
+        guard available else { return }
+        if level <= 0.001 { writeMode(0); return }
+        writeMode(stockMode)
+        writeMapping(flat(minNits * pow(maxNits / minNits, min(1, level))))
+    }
+
+    /// Put Apple's table and mode back.
+    static func restore() {
+        guard let map = stock, !written.isEmpty || modeWritten != nil else { return }
+        writeMode(stockMode)
+        pending = nil
+        lastWrite = .distantPast            // quitting: write now, not later
+        writeMapping(map)
+        written = ""
+        modeWritten = nil
+        logLine("logo: handed back to stock")
     }
 }
 
@@ -279,7 +489,7 @@ var gTap: CFMachPort? = nil
 /// driven dark (the brightness keys and the menu stay reachable).
 final class DimOverlay {
     private var windows: [NSWindow] = []
-    private let cap: CGFloat = 0.97
+    private let cap: CGFloat = 0.995
 
     private func makeWindow(_ screen: NSScreen) -> NSWindow {
         let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -385,11 +595,20 @@ final class MeshOverlay {
     private func makeMask(step: Int, phase: Int, width: Int, height: Int) -> CGImage? {
         let bytesPerRow = width * 4
         var data = [UInt8](repeating: 0, count: bytesPerRow * height)
+        // Every pattern repeats every 4 rows, so compute 4 rows and copy them down the mask:
+        // ~6 million pixel tests become ~12 thousand plus fast memory copies (this runs once a minute).
+        let period = 4
         data.withUnsafeMutableBufferPointer { buf in
-            for y in 0..<height {
+            guard let base = buf.baseAddress else { return }
+            for y in 0..<min(period, height) {
                 let row = y * bytesPerRow
                 for x in 0..<width where !MeshOverlay.isLit(step, x, y, phase) {
                     buf[row + x * 4 + 3] = 255
+                }
+            }
+            if height > period {
+                for y in period..<height {
+                    memcpy(base + y * bytesPerRow, base + (y % period) * bytesPerRow, bytesPerRow)
                 }
             }
         }
@@ -474,7 +693,28 @@ let gMeshOverlay = MeshOverlay()
 /// that gives the same white level, so the picture does not jump. The hardware is lowered
 /// first and the software dimming released a moment later, which avoids a bright flash.
 /// Does nothing while paused: stock is already in charge then, and its slider must not be moved.
+/// Stock settings SteadyDim changes only while it is in charge, and gives back whenever it hands
+/// over (pause, lock, quit), so a paused SteadyDim leaves the Mac exactly as stock.
+var gDitherOff = false          // temporal dithering currently turned off by SteadyDim
+var gAutoTurnedOff = false      // auto-brightness currently turned off by SteadyDim
+
+func handBackStockSettings() {
+    if gDitherOff {
+        _ = Dither.setEnabled(true)
+        gDitherOff = false
+        logLine("dither: back on (stock)")
+    }
+    if gAutoTurnedOff {
+        _ = setAutoBrightness(true)
+        gAutoTurnedOff = false
+        logLine("auto-brightness: back on (stock)")
+    }
+}
+
 func restoreEverything() {
+    setKeyRemap(false)
+    LidLogo.restore()
+    handBackStockSettings()
     guard gEngaged else { return }
     gEngaged = false
     if gDisplay != 0 {
@@ -516,6 +756,66 @@ func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refc
     return nil
 }
 
+// MARK: - Brightness keys without an event tap
+//
+// An event tap that can swallow keys needs the "System & App Protection Override" permission, and
+// macOS 27 shows "Accessing keyboard and mouse" in the island for as long as one is installed.
+// Instead, while SteadyDim is in charge, the brightness keys are remapped at the HID level to F18
+// (up) and F19 (down), which nothing uses, and caught as ordinary hot keys. Neither step needs a
+// permission or shows an indicator. macOS never sees a brightness key, so it never moves the
+// hardware level (no flash). The remap is removed on pause, lock and quit, and does not survive
+// a restart, so the keys always fall back to stock if SteadyDim is not running.
+//
+// The built-in keyboard sends Apple top-case usages 0xFF/0x05 (down) and 0xFF/0x04 (up)
+// (its FnFunctionUsageMap); Apple's external keyboards send consumer 0x0C/0x70 and 0x0C/0x6F.
+
+var gRemapOn = false
+var gHotKeyRefs: [EventHotKeyRef?] = []
+
+func setKeyRemap(_ on: Bool) {
+    guard on != gRemapOn else { return }
+    let up = 0x70000006D, down = 0x70000006E            // keyboard page: F18, F19
+    let pairs: [(Int, Int)] = on ? [(0xFF00000004, up), (0xFF00000005, down), (0xC0000006F, up), (0xC00000070, down)] : []
+    let list = pairs.map { "{\"HIDKeyboardModifierMappingSrc\":\($0.0),\"HIDKeyboardModifierMappingDst\":\($0.1)}" }
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
+    task.arguments = ["property", "--set", "{\"UserKeyMapping\":[\(list.joined(separator: ","))]}"]
+    task.standardOutput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+    do {
+        try task.run()
+        task.waitUntilExit()
+        gRemapOn = on && task.terminationStatus == 0
+        logLine("brightness keys \(on ? "remapped to F18/F19" : "back to stock") (hidutil status \(task.terminationStatus))")
+    } catch {
+        logLine("hidutil failed: \(error)")
+    }
+}
+
+func installHotKeys() -> Bool {
+    if !gHotKeyRefs.isEmpty { return true }
+    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+        var hk = EventHotKeyID()
+        GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                          nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
+        Dimmer.shared.hotKey(hk.id)
+        return noErr
+    }, 1, &spec, nil, nil)
+    guard status == noErr else { return false }
+    let fineMods = UInt32(optionKey | shiftKey)
+    let keys: [(Int, UInt32, UInt32)] = [(kVK_F18, 0, 1), (kVK_F19, 0, 2), (kVK_F18, fineMods, 3), (kVK_F19, fineMods, 4)]
+    for (code, mods, id) in keys {
+        var ref: EventHotKeyRef?
+        let st = RegisterEventHotKey(UInt32(code), mods, EventHotKeyID(signature: OSType(0x5344_4B59), id: id),
+                                     GetApplicationEventTarget(), 0, &ref)
+        if st != noErr { logLine("hot key \(id) not registered (\(st))"); return false }
+        gHotKeyRefs.append(ref)
+    }
+    return true
+}
+
+/// The old way, kept for `defaults write local.steadydim keyMode tap`.
 func installTap() -> Bool {
     if gTap != nil { return true }
     let mask = CGEventMask(1) << 14
@@ -538,6 +838,10 @@ final class Dimmer: ObservableObject {
     var whiteCandidateCount = 0
     let keySteps = 16.0
     let lowestStep = 1.0 / 16.0  // one key press above off, about 1 nit
+    // Extra-dim range below stock's lowest step: three more quarter steps down to minNits.
+    // Stock cannot go below ~1 nit; with the panel held steady there is no reason not to.
+    let minLevel = 1.0 / 64.0
+    let minNits = 0.12
 
     // How stock macOS maps the 16 key steps to white level, as reported by the brightness
     // service on a PROLED MacBook Pro (sdprobe, 28 Nov 2026):
@@ -572,6 +876,9 @@ final class Dimmer: ObservableObject {
     @Published var edrCheck = false                // test shows SDR white next to an EDR peak patch, no dimming
     @Published var ditherDisabled = false          // experimental: turn off temporal dithering on the built-in panel
     @Published var meshDimming = false             // experimental: dim the built-in panel with a pixel mesh (MeshOverlay)
+    @Published var dimCursor = true                // built-in panel dims through the colour table, so the pointer dims too
+    @Published var logoManual = false              // Apple logo on the lid: false = follow SteadyDim's level
+    @Published var logoLevel: Double = 0.4         // manual logo level, 0 = off
     @Published var meshUnavailable = false         // mesh is on but cannot be used right now (scaled resolution)
     var panelPixels: (width: Int, height: Int)? = nil
     var panelPixelsRead = false
@@ -580,6 +887,12 @@ final class Dimmer: ObservableObject {
     var calScales: [Double] = []                   // measured table values, rising, ending in 1.0
     var calFractions: [Double] = []                // the share of maximum white each one gives, ending in 1.0
     var sessionActive = true                       // false while another user has the screen
+    var screenLocked = false                       // the lock screen sits above the overlay, so hand back while locked
+    var screensAsleep = false                      // nothing to do while the display is off: the timer stops
+    var inUse: Bool { return sessionActive && !screenLocked }
+    var brightnessEventsDisplay: CGDirectDisplayID = 0   // display registered for change callbacks, 0 = polling only
+    var lastWhiteCheck = Date.distantPast
+    var timerInterval: TimeInterval = 0
     @Published var shadowDetail: Double = 1.0      // 0 = exact light scaling, 1 = plain signal scaling. 1 matched stock best by eye (28 Nov 2026)
     var testHardware: Bool { return testSide == 0 } // stock hardware dimming is in charge on side A
     @Published var testNits: Double = 84.0
@@ -589,6 +902,7 @@ final class Dimmer: ObservableObject {
     var onChange: (() -> Void)?
     var onOpenTest: (() -> Void)?
     var onKeyStep: (() -> Void)?
+    var useTap = false
 
     func nitsFor(_ x: Double) -> Double {
         if x <= 0.0005 { return 0.0 }
@@ -601,7 +915,11 @@ final class Dimmer: ObservableObject {
             let fraction = position - Double(index)
             let n0 = stockTable[index]
             let n1 = stockTable[index + 1]
-            if n0 <= 0.0 { return n1 }                          // stock holds the first step's level all the way down to off
+            if n0 <= 0.0 {
+                // Below stock's first step: fall in even ratio from n1 to minNits at minLevel.
+                let q = max(0.0, (position - 0.25) / 0.75)
+                return minNits * pow(n1 / minNits, q)
+            }
             return min(maxNits, n0 * pow(n1 / n0, fraction))    // even ratio between neighbouring steps
         }
         let knee = stockTable[kneeIndex]
@@ -614,7 +932,7 @@ final class Dimmer: ObservableObject {
     var nits: Double { return nitsFor(level) }
     func nitsText(_ n: Double) -> String {
         if n <= 0.0 { return "OFF" }
-        return n < 10.0 ? String(format: "%.1f", n) : String(format: "%.0f", n)
+        return n < 1.0 ? String(format: "%.2f", n) : n < 10.0 ? String(format: "%.1f", n) : String(format: "%.0f", n)
     }
     var nitsLabel: String { return nitsText(nits) }
     var percent: Int { return Int((level * 100.0).rounded()) }
@@ -665,40 +983,83 @@ final class Dimmer: ObservableObject {
         }
         ditherDisabled = defaults.bool(forKey: "ditherDisabled")
         meshDimming = defaults.bool(forKey: "meshDimming")
-        level = min(1.0, max(lowestStep, level))     // never start up with the display off
+        if defaults.object(forKey: "dimCursor") != nil { dimCursor = defaults.bool(forKey: "dimCursor") }
+        logoManual = defaults.bool(forKey: "logoManual")
+        if defaults.object(forKey: "logoLevel") != nil { logoLevel = min(1.0, max(0.0, defaults.double(forKey: "logoLevel"))) }
+        LidLogo.captureStock()
+        level = min(1.0, max(minLevel, level))       // never start up with the display off
 
         // The overlay does the dimming, so the gamma table stays at identity. Raise the hardware
         // to maximum; apply() then puts the overlay up at the right opacity.
         if gDisplay != 0 {
             setHardwareBrightness(gDisplay, 1.0)
         }
-        apply()
-        if ditherDisabled { applyDither() }
+        apply()          // also turns dithering off, if that setting is on
 
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        useTap = defaults.string(forKey: "keyMode") == "tap"
+        if !useTap {
+            keysIntercepted = installHotKeys()
+            logLine("launch: brightness keys via remap + hot keys = \(keysIntercepted)")
+        }
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: useTap] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
-        if trusted { keysIntercepted = installTap() }
-        logLine("launch: accessibility trusted = \(trusted), key tap installed = \(keysIntercepted)")
+        // macOS 27 split the old Accessibility list: blocking the brightness keys needs
+        // Device Control and Data Access, and on 27.3 also Input Monitoring. Ask for both, then
+        // just try the tap: whether it can be created is the only test that matters.
+        if useTap {
+        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        keysIntercepted = installTap()
+        logLine("launch: accessibility trusted = \(trusted), input monitoring = \(CGPreflightListenEventAccess()), post events = \(CGPreflightPostEventAccess()), key tap installed = \(keysIntercepted)")
+        }
+        if useTap && !keysIntercepted {
+            // Which half is missing: a listen-only tap needs Input Monitoring alone.
+            let probe = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                                          eventsOfInterest: CGEventMask(1) << 14, callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil)
+            logLine("launch: listen-only tap possible = \(probe != nil)")
+            if let p = probe { CFMachPortInvalidate(p) }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             logLine("launch +1s: hardware brightness read = \(hardwareBrightness(gDisplay).map { String(format: "%.4f", $0) } ?? "unreadable")")
         }
 
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        if gDisplay != 0 { watchBrightness(gDisplay) }
+        updateTimer()
 
         // Wake, display wake and display rearrangement all reset the colour table.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             gDimOverlay.rebuild()        // the overlay windows can be lost across sleep
             gMeshOverlay.rebuild()
+            self?.screensAsleep = false
             self?.apply()
             if self?.ditherDisabled == true { self?.applyDither() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             gDimOverlay.rebuild()
             gMeshOverlay.rebuild()
+            self?.screensAsleep = false
             self?.apply()
             if self?.ditherDisabled == true { self?.applyDither() }
+        }
+        // Battery: with the display off there is nothing to keep steady, so stop the timer.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screensAsleep = true
+            self?.updateTimer()
+        }
+        // The lock screen is drawn above every app window, overlay included, so with the panel
+        // pinned at maximum it would glare at full white. Hand back to stock while locked.
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            guard let me = self, !me.screenLocked else { return }
+            me.screenLocked = true
+            logLine("screen locked: handing the display back")
+            restoreEverything()
+            me.updateTimer()
+        }
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            guard let me = self, me.screenLocked else { return }
+            me.screenLocked = false
+            logLine("screen unlocked")
+            me.apply()
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.lutTarget = -1.0
@@ -713,6 +1074,7 @@ final class Dimmer: ObservableObject {
             me.sessionActive = false
             logLine("session resigned: handing the display back")
             restoreEverything()
+            me.updateTimer()
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let me = self else { return }
@@ -726,6 +1088,10 @@ final class Dimmer: ObservableObject {
 
     /// Auto-brightness can be switched on in System Settings at any time; re-check when the panel opens.
     func refreshAutoBrightness() {
+        if let auto = autoBrightnessEnabled() {
+            if autoBrightnessOn != auto { autoBrightnessOn = auto }
+            return
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let model = readSystemBrightnessModel()
             DispatchQueue.main.async {
@@ -733,6 +1099,73 @@ final class Dimmer: ObservableObject {
                 if me.autoBrightnessOn != auto { me.autoBrightnessOn = auto }
             }
         }
+    }
+
+    /// The "TURN OFF" button next to the auto-brightness warning.
+    func turnOffAutoBrightness() {
+        UserDefaults.standard.set(true, forKey: "autoBrightnessStock")   // hand it back on pause and quit
+        let ok = setAutoBrightness(false)
+        if ok { gAutoTurnedOff = true }
+        logLine("auto-brightness off requested -> \(ok ? "done" : "not accepted")")
+        if ok {
+            autoBrightnessOn = false
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+            NSWorkspace.shared.open(url)     // let the user flip it by hand
+        }
+        apply()
+    }
+
+    // MARK: battery
+
+    /// One timer, as slow as it can be. The brightness callback catches hardware changes at once,
+    /// so the timer is only a safety net: slow when callbacks work, faster when they do not,
+    /// slower still while paused, and stopped while the display sleeps or the screen is locked.
+    func updateTimer() {
+        let wanted: TimeInterval
+        if screensAsleep || screenLocked || !sessionActive {
+            wanted = 0
+        } else if testOpen {
+            wanted = 0.5                                     // the test window shows live readings
+        } else if !active {
+            wanted = 10.0
+        } else {
+            wanted = brightnessEventsDisplay != 0 ? 3.0 : 1.0
+        }
+        if wanted == timerInterval, (timer != nil) == (wanted > 0) { return }
+        timer?.invalidate()
+        timer = nil
+        timerInterval = wanted
+        guard wanted > 0 else { return }
+        let t = Timer(timeInterval: wanted, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = wanted * 0.25                          // lets macOS batch the wake-ups
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func watchBrightness(_ display: CGDirectDisplayID) {
+        guard display != 0, display != brightnessEventsDisplay else { return }
+        if registerBrightnessChanges(display) {
+            brightnessEventsDisplay = display
+            logLine("brightness change callbacks on: polling slowly")
+        } else {
+            logLine("brightness change callbacks unavailable: polling every second")
+        }
+        updateTimer()
+    }
+
+    /// Called on the main thread when the hardware level moves. Puts it straight back to maximum
+    /// while SteadyDim is in charge, so the PWM never gets more than a moment.
+    func hardwareChanged(to value: Double?) {
+        guard steadyMode, gDisplay != 0 else { return }
+        if Date().timeIntervalSince(hardwareChangedAt) < 3.0 { return }   // the test is ramping on purpose
+        let now = value ?? Double(hardwareBrightness(gDisplay) ?? 1.0)
+        if now < 0.995 {
+            logLine(String(format: "hardware moved to %.4f: back to maximum", now))
+            setHardwareBrightness(gDisplay, 1.0)
+            if autoBrightnessOn == false, autoBrightnessEnabled() == true { autoBrightnessOn = true }
+        }
+        let atMax = now > 0.999
+        if atMax != hardwareAtMax { hardwareAtMax = atMax }
     }
 
     /// The built-in panel can go away (lid closed with an external display) and come back.
@@ -743,6 +1176,7 @@ final class Dimmer: ObservableObject {
         }
         if let display = builtinDisplay() {
             gDisplay = display
+            watchBrightness(display)
             lutTarget = -1.0
             if !displayPresent { displayPresent = true }
             logLine("built-in display is active")
@@ -900,7 +1334,7 @@ final class Dimmer: ObservableObject {
         }
     }
 
-    var steadyMode: Bool { return sessionActive && (active || testOpen) && !(testOpen && testHardware) }
+    var steadyMode: Bool { return inUse && (active || testOpen) && !(testOpen && testHardware) }
 
     // The overlay is the everyday dimming method. The flicker test still uses the gamma table
     // (the overlay would sit on top of the test window), which is fine: both hold the hardware at
@@ -918,6 +1352,18 @@ final class Dimmer: ObservableObject {
     /// keeps the colour table at identity; gamma mode uses the transfer table and hides the overlay.
     /// The two never stack: when the overlay takes over, any dimming table still loaded is released.
     func refreshDimming() {
+        if usingOverlay && dimCursor && !meshDimming && gDisplay != 0 {
+            // The pointer is drawn on its own hardware plane above every window, so the overlay
+            // cannot darken it and it glares at full white. The colour table is applied after
+            // that plane is blended in, so dimming the built-in panel there dims the pointer too.
+            // With shadowDetail at 1 the table is white * v, the same scaling the overlay gives.
+            // Other screens keep the overlay. Re-sent on every tick, which also repairs the table
+            // if macOS resets it (display reconfiguration, ColorSync).
+            gMeshOverlay.hide()
+            setGamma()
+            gDimOverlay.set(opacity: CGFloat(overlayOpacity), shown: true, builtinOpacity: 0)
+            return
+        }
         if usingOverlay {
             if lutTarget >= 0 || !lut.isEmpty {
                 if gDisplay != 0 { CGDisplayRestoreColorSyncSettings() }
@@ -966,6 +1412,28 @@ final class Dimmer: ObservableObject {
         return w == native.width && h == native.height
     }
 
+    /// Dim the pointer with the picture (colour table on the built-in panel). Saved across launches.
+    func setDimCursor(_ on: Bool) {
+        dimCursor = on
+        UserDefaults.standard.set(on, forKey: "dimCursor")
+        logLine("dim cursor: \(on ? "on" : "off")")
+        apply()
+    }
+
+    /// Apple logo: follow SteadyDim's level, or a level set by hand. Saved across launches.
+    func setLogoManual(_ on: Bool) {
+        logoManual = on
+        UserDefaults.standard.set(on, forKey: "logoManual")
+        logLine("logo: \(on ? "manual" : "follows the screen")")
+        apply()
+    }
+
+    func setLogoLevel(_ value: Double) {
+        logoLevel = min(1.0, max(0.0, value))
+        UserDefaults.standard.set(logoLevel, forKey: "logoLevel")
+        apply()
+    }
+
     /// Mesh dimming on the built-in panel (see MeshOverlay). Saved across launches.
     func setMeshDimming(_ on: Bool) {
         meshDimming = on
@@ -976,7 +1444,7 @@ final class Dimmer: ObservableObject {
     }
 
     func apply() {
-        if sessionActive && (active || testOpen) {
+        if inUse && (active || testOpen) {
             gEngaged = true
             gRestoreHardware = Float(min(1.0, max(lowestStep, level)))
         }
@@ -987,16 +1455,24 @@ final class Dimmer: ObservableObject {
             gDimOverlay.set(opacity: 0, shown: false)
             gMeshOverlay.hide()
         }
+        if !useTap { setKeyRemap(inUse && (active || testOpen)) }
+        if ditherDisabled && wantDitherOff != gDitherOff { applyDither() }
+        else if !ditherDisabled && gDitherOff { applyDither() }
+        syncAutoBrightness()
+        // The logo: a manual level holds even while paused; following only while SteadyDim dims.
+        if inUse && logoManual { LidLogo.manual(logoLevel) }
+        else if steadyMode && displayPresent { LidLogo.follow(screenNits: nits) }
+        else { LidLogo.restore() }
+        updateTimer()
         onChange?()
     }
 
     func tick() {
-        if gTap == nil && AXIsProcessTrusted() {
-            let ok = installTap()
-            logLine("accessibility now trusted, key tap installed = \(ok)")
-            if ok != keysIntercepted { keysIntercepted = ok }
+        if useTap, gTap == nil, installTap() {
+            logLine("key capture permission granted, key tap installed")
+            keysIntercepted = true
         }
-        guard sessionActive else { return }
+        guard inUse, !screensAsleep else { return }
         guard ensureDisplay() else {
             if hardwareAtMax { hardwareAtMax = false }
             return
@@ -1007,13 +1483,15 @@ final class Dimmer: ObservableObject {
             pinHardware()
         }
         // Safety: a fully dark screen is only allowed while the brightness keys can bring it back.
-        if level < lowestStep && !keysIntercepted && active && !testOpen { setLevel(lowestStep) }
+        if level < minLevel && !keysIntercepted && active && !testOpen { setLevel(minLevel) }
         let atMax = (hardwareBrightness(gDisplay) ?? 1.0) > 0.999
         if atMax != hardwareAtMax { hardwareAtMax = atMax }
         // While the panel sits at maximum, the driver's level divided by the HDR headroom is the
         // real white level. Adopt it once three readings in a row agree, so the table scales from
         // the true maximum on this machine and in this light.
-        if steadyMode && atMax, let lvl = panelNits(), let screen = builtinScreen(gDisplay) {
+        let whiteSettled = whiteCandidateCount >= 3 && Date().timeIntervalSince(lastWhiteCheck) < 30.0
+        if steadyMode && atMax && !whiteSettled, let lvl = panelNits(), let screen = builtinScreen(gDisplay) {
+            lastWhiteCheck = Date()
             let h = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
             let white = h >= 1.0 ? lvl / h : 0.0
             if white > 200.0 && white < 1200.0 {
@@ -1043,15 +1521,15 @@ final class Dimmer: ObservableObject {
     }
 
     func setLevel(_ newLevel: Double) {
-        let minLevel = keysIntercepted ? 0.0 : lowestStep
-        level = min(1.0, max(minLevel, newLevel))
-        UserDefaults.standard.set(max(lowestStep, level), forKey: "position")
+        let floor = keysIntercepted ? 0.0 : minLevel
+        level = min(1.0, max(floor, newLevel))
+        UserDefaults.standard.set(max(minLevel, level), forKey: "position")
         apply()
     }
 
     /// The gauge stops one step above off; only the keys go all the way to off, as in stock macOS.
     func setLevelFromGauge(_ newLevel: Double) {
-        setLevel(max(lowestStep, newLevel))
+        setLevel(max(minLevel, newLevel))
     }
 
     func setShadowDetail(_ newValue: Double) {
@@ -1062,11 +1540,23 @@ final class Dimmer: ObservableObject {
         onChange?()
     }
 
+    /// A remapped brightness key (see setKeyRemap): 1 up, 2 down, 3 and 4 the same with Option+Shift.
+    func hotKey(_ id: UInt32) {
+        guard active || testOpen, displayPresent else { return }
+        let direction = (id == 1 || id == 3) ? 1.0 : -1.0
+        let fine = id >= 3
+        logLine("key: \(direction > 0 ? "up" : "down")\(fine ? " (fine)" : "")\(testOpen ? " [test]" : "")")
+        if testOpen { testKeyStep(direction: direction, fine: fine) } else { keyStep(direction: direction, fine: fine) }
+    }
+
     /// 16 full steps like the stock keys, quarter steps with Option+Shift. Snaps to the step grid.
     func keyStep(direction: Double, fine: Bool) {
         let grid = keySteps * 4.0
         let current = (level * grid).rounded()
-        let next = current + direction * (fine ? 1.0 : 4.0)
+        // Below stock step 1 every press is a quarter step, so the extra-dim levels are reachable.
+        let big = (direction < 0 ? current <= 4.0 : current < 4.0) ? 1.0 : 4.0
+        var next = current + direction * (fine ? 1.0 : big)
+        if direction > 0 && next > 4.0 && current < 4.0 { next = 4.0 }
         setLevel(next / grid)
         onKeyStep?()
     }
@@ -1091,6 +1581,7 @@ final class Dimmer: ObservableObject {
     func requestAccess() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -1323,9 +1814,28 @@ final class Dimmer: ObservableObject {
 
     /// Temporal dithering control. Writes enableDither on the built-in panel through the Dither
     /// enum above, and logs whether the write was accepted so the result is visible in the log.
+    /// Dithering is off only while SteadyDim is dimming; paused, it is stock (on).
+    var wantDitherOff: Bool { return ditherDisabled && active && inUse }
+
     func applyDither() {
-        let r = Dither.setEnabled(!ditherDisabled)
-        logLine("dither: \(ditherDisabled ? "OFF requested" : "ON (default)") -> \(r.ok ? "wrote ok, \(r.detail)" : "no write, \(r.detail)")")
+        let off = wantDitherOff
+        let r = Dither.setEnabled(!off)
+        gDitherOff = off && r.ok
+        logLine("dither: \(off ? "OFF requested" : "ON (stock)") -> \(r.ok ? "wrote ok, \(r.detail)" : "no write, \(r.detail)")")
+    }
+
+    /// Auto-brightness fights the pinned panel, so it is off while SteadyDim dims, and back on
+    /// when it hands over, if it was on before SteadyDim first turned it off.
+    func syncAutoBrightness() {
+        guard UserDefaults.standard.bool(forKey: "autoBrightnessStock") else { return }
+        let want = active && inUse
+        if want && !gAutoTurnedOff {
+            if setAutoBrightness(false) { gAutoTurnedOff = true; autoBrightnessOn = false }
+        } else if !want && gAutoTurnedOff {
+            _ = setAutoBrightness(true)
+            gAutoTurnedOff = false
+            logLine("auto-brightness: back on (stock)")
+        }
     }
 
     func setDitherDisabled(_ disabled: Bool) {
@@ -1473,8 +1983,19 @@ struct BrightnessDial: View {
                 if dx * dx + dy * dy < 500 { return }   // ignore the dead centre
                 var deg = atan2(dy, dx) * 180.0 / .pi
                 if deg < 0 { deg += 360 }
-                if deg < 135 { deg += 360 }             // arc spans 135 to 405
-                let lvl = min(1.0, max(0.0, (deg - 135.0) / 270.0))
+                // The gap at the bottom (45 to 135 degrees) is past either end of the ring: snap to
+                // the nearer end instead of wrapping, so overshooting the minimum never jumps to max.
+                var lvl: Double
+                if deg > 45 && deg < 135 {
+                    lvl = deg >= 90 ? 0.0 : 1.0
+                } else {
+                    if deg < 135 { deg += 360 }         // arc spans 135 to 405
+                    lvl = min(1.0, max(0.0, (deg - 135.0) / 270.0))
+                }
+                // A drag never leaps across the ring in one move: a big jump means the finger
+                // went round the gap, so stay pinned at the end it was nearest.
+                let firstTouch = abs(g.translation.width) + abs(g.translation.height) < 1.0
+                if !firstTouch && abs(lvl - model.level) > 0.5 { lvl = model.level < 0.5 ? 0.0 : 1.0 }
                 model.setLevelFromGauge(lvl)
             }
         )
@@ -1630,8 +2151,15 @@ struct PanelView: View {
             if !model.displayPresent {
                 StatusRow(title: "BUILT-IN DISPLAY", value: "NOT ACTIVE", color: Theme.warn)
             }
-            if model.autoBrightnessOn {
-                StatusRow(title: "AUTO BRIGHTNESS", value: "ON, TURN IT OFF", color: Theme.warn)
+            if model.autoBrightnessOn && model.active {
+                HStack(spacing: 6) {
+                    tagText("AUTO BRIGHTNESS ON")
+                    Spacer()
+                    Button(action: { model.turnOffAutoBrightness() }) {
+                        Text("TURN OFF").font(Theme.mono(10, .semibold)).foregroundColor(Theme.warn)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             if model.keysIntercepted {
                 StatusRow(title: "KEY CAPTURE", value: "ON", color: Theme.ok)
@@ -1681,6 +2209,41 @@ struct PanelView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            Button(action: { model.setDimCursor(!model.dimCursor) }) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        Rectangle().stroke(Theme.dim, lineWidth: 1).frame(width: 12, height: 12)
+                        if model.dimCursor { Rectangle().fill(Theme.fg).frame(width: 6, height: 6) }
+                    }
+                    tagText("DIM CURSOR TOO")
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if LidLogo.available {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        tagText("APPLE LOGO")
+                        Spacer()
+                        Button(action: { model.setLogoManual(false) }) { Text("FOLLOW SCREEN") }
+                            .buttonStyle(LineButton(filled: !model.logoManual))
+                        Button(action: { model.setLogoManual(true) }) { Text("MANUAL") }
+                            .buttonStyle(LineButton(filled: model.logoManual))
+                    }
+                    if model.logoManual {
+                        HStack {
+                            tagText("LOGO BRIGHTNESS")
+                            Spacer()
+                            Text(model.logoLevel <= 0.001 ? "OFF" : String(format: "%.0f%%", model.logoLevel * 100.0))
+                                .font(Theme.mono(10, .semibold)).foregroundColor(Theme.fg)
+                        }
+                        SegmentGauge(value: Binding(get: { model.logoLevel }, set: { model.setLogoLevel($0) }))
+                    }
+                }
+            }
 
             HStack(spacing: 8) {
                 Button(action: { model.setMeshDimming(!model.meshDimming) }) {
@@ -2060,6 +2623,40 @@ final class HUD {
     }
 }
 
+// MARK: - Native brightness pop-up
+//
+// macOS never sees the brightness keys while SteadyDim is in charge, so its own pop-up (the
+// one that appears in the Dynamic Island) would not appear. SteadyDim asks the system's
+// on-screen display service for that same pop-up, so it looks and fades exactly like stock.
+// OSDManager is private (external-display brightness tools use it too); if it is missing,
+// the small stand-in HUD above is used instead.
+
+@objc protocol OSDManagerShape {
+    func showImage(_ image: Int64, onDisplayID display: CGDirectDisplayID, priority: UInt32,
+                   msecUntilFade: UInt32, filledChiclets: UInt32, totalChiclets: UInt32, locked: Bool)
+}
+
+enum NativeOSD {
+    static let manager: AnyObject? = {
+        guard dlopen("/System/Library/PrivateFrameworks/OSD.framework/OSD", RTLD_NOW) != nil,
+              let cls = NSClassFromString("OSDManager") as? NSObject.Type,
+              cls.responds(to: NSSelectorFromString("sharedManager")) else { return nil }
+        return cls.perform(NSSelectorFromString("sharedManager"))?.takeUnretainedValue()
+    }()
+
+    /// Show the stock brightness pop-up with `level` (0...1) as 16 segments. Returns false if unavailable.
+    static func showBrightness(_ level: Double, display: CGDirectDisplayID) -> Bool {
+        guard let m = manager,
+              m.responds(to: NSSelectorFromString("showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:"))
+        else { return false }
+        // The extra-dim levels below stock's first step still show one segment, so "on" never looks "off".
+        let filled = level <= 0.0005 ? 0 : max(1, Int((level * 16.0).rounded()))
+        unsafeBitCast(m, to: OSDManagerShape.self).showImage(1, onDisplayID: display, priority: 0x1f4, msecUntilFade: 1000,
+                                                             filledChiclets: UInt32(filled), totalChiclets: 16, locked: false)
+        return true
+    }
+}
+
 // MARK: - Icons
 
 func gaugeImage(level: Double, active: Bool) -> NSImage {
@@ -2183,6 +2780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onOpenTest = { [weak self] in self?.openTest() }
         model.onKeyStep = { [weak self] in
             guard let me = self else { return }
+            if NativeOSD.showBrightness(me.model.level, display: gDisplay != 0 ? gDisplay : CGMainDisplayID()) { return }
             let text = me.model.nits <= 0.0 ? "OFF" : "\(me.model.nitsLabel) NITS"
             me.hud.show(level: me.model.level, label: text, on: gDisplay != 0 ? builtinScreen(gDisplay) : nil)
         }
@@ -2192,10 +2790,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         restoreEverything()
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return false
     }
 
     func updateIcon() {

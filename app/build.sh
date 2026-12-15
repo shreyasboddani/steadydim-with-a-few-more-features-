@@ -37,8 +37,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>SteadyDim</string>
     <key>CFBundleIconFile</key><string>SteadyDim</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.7</string>
-    <key>CFBundleVersion</key><string>12</string>
+    <key>CFBundleShortVersionString</key><string>1.9</string>
+    <key>CFBundleVersion</key><string>14</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
@@ -50,20 +50,42 @@ echo "3/6 rendering the icon"
 "$APP/Contents/MacOS/SteadyDim" --render-icon "$STAGE/SteadyDim.iconset"
 iconutil -c icns "$STAGE/SteadyDim.iconset" -o "$APP/Contents/Resources/SteadyDim.icns"
 
-echo "4/6 signing locally"
-codesign --force -s - "$APP"
+echo "4/6 signing"
+# An Apple Development certificate (free, from Xcode) gives a signature that stays the same
+# across rebuilds. Without one, a local self-signed identity or ad-hoc signing is used.
+DEV_ID="$(security find-identity -v -p codesigning | awk '/"Apple Development:/ {print $2; exit}')"
+if [ -n "$DEV_ID" ] && codesign --force -s "$DEV_ID" "$APP"; then STABLE=1; fi
+# A stable local identity keeps macOS permissions (Input Monitoring, Device Control) across
+# rebuilds; an ad-hoc signature changes every build and silently voids them. The identity
+# lives in its own keychain, created once on this Mac (see README). Falls back to ad-hoc.
+KC="$HOME/Library/Keychains/steadydim-signing.keychain-db"
+[ -n "$DEV_ID" ] || STABLE=0
+if [ -z "$DEV_ID" ] && [ -f "$KC" ]; then
+  security unlock-keychain -p steadydim "$KC" 2>/dev/null || true
+  ID="$(security find-identity -p codesigning "$KC" | awk '/SteadyDim Local Signing/ {print $2; exit}')"
+  if [ -n "$ID" ] && codesign --force --keychain "$KC" -s "$ID" "$APP"; then STABLE=1; fi
+fi
+[ "$STABLE" = 1 ] || codesign --force -s - "$APP"
 
 echo "5/6 stopping the running copy"
 pkill -x SteadyDim 2>/dev/null || true
 sleep 1
 
 echo "6/6 installing to /Applications"
+# Remove the island extension an earlier build installed, if any.
+if [ -d "$DEST/Contents/PlugIns/SteadyDimIsland.appex" ]; then
+  pluginkit -r "$DEST/Contents/PlugIns/SteadyDimIsland.appex" 2>/dev/null || true
+  rm -rf "$DEST/Contents/PlugIns"
+fi
 ditto "$APP" "$DEST"
 touch "$DEST"
 
 # A rebuilt app looks like a different program to macOS, so an older Accessibility grant
 # stays listed as "on" but silently stops working. Clear it so the app asks again cleanly.
-tccutil reset Accessibility local.steadydim >/dev/null 2>&1 || true
+if [ "$STABLE" != 1 ]; then
+  tccutil reset Accessibility local.steadydim >/dev/null 2>&1 || true
+  tccutil reset ListenEvent local.steadydim >/dev/null 2>&1 || true
+fi
 
 echo
 echo "Installed: $DEST"
