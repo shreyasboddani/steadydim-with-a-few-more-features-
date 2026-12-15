@@ -54,8 +54,8 @@ It is an experiment. The idea comes from camera tests, not a lab measurement, an
 ## Build and install
 
 ```
-git clone https://github.com/shreyasboddani/MACPROLEDdim.git
-cd MACPROLEDdim/app
+git clone https://github.com/shreyasboddani/steadydim-with-a-few-more-features-.git
+cd steadydim-with-a-few-more-features-/app
 bash build.sh
 ```
 
