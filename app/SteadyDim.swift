@@ -430,6 +430,26 @@ enum Dither {
         }
         return (wrote > 0, "framebuffer nodes written: \(wrote) of \(seen) seen")
     }
+
+    /// True if any framebuffer node has dithering on (or reports nothing). Reading is free;
+    /// writing makes macOS announce a display change, so SteadyDim only writes when this says so.
+    static func anyEnabled() -> Bool {
+        var iterator = io_iterator_t()
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferAP"), &iterator) == KERN_SUCCESS else {
+            return true
+        }
+        defer { IOObjectRelease(iterator) }
+        var any = false
+        var service = IOIteratorNext(iterator)
+        while service != IO_OBJECT_NULL {
+            if let v = IORegistryEntryCreateCFProperty(service, "enableDither" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool, v {
+                any = true
+            }
+            IOObjectRelease(service)
+            service = IOIteratorNext(iterator)
+        }
+        return any
+    }
 }
 
 // MARK: - Debug log (temporary, while this is being tuned)
@@ -1033,14 +1053,14 @@ final class Dimmer: ObservableObject {
             gMeshOverlay.rebuild()
             self?.screensAsleep = false
             self?.apply()
-            if self?.ditherDisabled == true { self?.applyDither() }
+            self?.reassertDither()
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             gDimOverlay.rebuild()
             gMeshOverlay.rebuild()
             self?.screensAsleep = false
             self?.apply()
-            if self?.ditherDisabled == true { self?.applyDither() }
+            self?.reassertDither()
         }
         // Battery: with the display off there is nothing to keep steady, so stop the timer.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1064,11 +1084,12 @@ final class Dimmer: ObservableObject {
             me.apply()
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.lutTarget = -1.0
-            gDimOverlay.rebuild()        // screen added, removed or rearranged
-            gMeshOverlay.rebuild()
-            self?.apply()
-            if self?.ditherDisabled == true { self?.applyDither() }
+            // These come in bursts (and SteadyDim's own writes can cause one), so handle a burst once.
+            guard let me = self else { return }
+            me.screenChangeWork?.cancel()
+            let work = DispatchWorkItem { [weak me] in me?.screenParametersChanged() }
+            me.screenChangeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
         }
         // Fast user switching: give the display back while someone else has the screen.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1825,6 +1846,24 @@ final class Dimmer: ObservableObject {
     /// enum above, and logs whether the write was accepted so the result is visible in the log.
     /// Dithering is off only while SteadyDim is dimming; paused, it is stock (on).
     var wantDitherOff: Bool { return ditherDisabled && active && inUse }
+
+    var screenChangeWork: DispatchWorkItem?
+
+    /// Screen added, removed or rearranged: rebuild once per burst of notifications.
+    func screenParametersChanged() {
+        lutTarget = -1.0
+        gDimOverlay.rebuild()
+        gMeshOverlay.rebuild()
+        apply()
+        reassertDither()
+    }
+
+    /// Wake and display changes can turn dithering back on. Write only if it really is on:
+    /// every write makes macOS announce a display change, which used to loop back here.
+    func reassertDither() {
+        guard wantDitherOff, Dither.anyEnabled() else { return }
+        applyDither()
+    }
 
     func applyDither() {
         let off = wantDitherOff
